@@ -280,6 +280,7 @@ export class purchaseInvoicesService {
     const itemNumberCache = new Map<string, Promise<string>>();
     let includesWithholding = false;
     try {
+      // Imported returns can be stored as negative Servit. Keep them separate from purchases of the same item.
       const sqlQ = `SELECT
                     SUM(f.Servit) AS Servit,
                     SUM(f.Tornat) AS Tornat,
@@ -296,6 +297,7 @@ export class purchaseInvoicesService {
                 GROUP BY
                     f.Producte,
                     mp.Codigo,
+                    CASE WHEN f.Servit < 0 THEN 1 ELSE 0 END,
                     left(mp.nombre, 5),
                     f.Desconte,
                     f.Preu,
@@ -380,20 +382,14 @@ export class purchaseInvoicesService {
           throw new Error(errorMsg);
         }
 
+        const documentSign = endpointline === 'purchaseCreditMemoLines' ? -1 : 1;
         const addLineToInvoice = (qtyValue: number, isTornat: boolean) => {
           if (qtyValue === 0) return;
 
-          let quantity = Math.abs(qtyValue);
-          let unitPrice = line.UnitPrice;
-          let qtySign = isTornat ? -1 : 1;
-
-          if (endpointline === 'purchaseInvoiceLines' && qtySign < 0) {
-            unitPrice *= -1;
-          }
-
-          if (endpointline === 'purchaseCreditMemoLines' && qtySign > 0) {
-            unitPrice *= -1;
-          }
+          const signedReturn = !isTornat && qtyValue < 0;
+          const isReturn = isTornat || signedReturn;
+          const quantity = signedReturn ? qtyValue * documentSign : Math.abs(qtyValue);
+          const unitPrice = signedReturn ? line.UnitPrice : line.UnitPrice * (isReturn ? -1 : 1) * documentSign;
 
           if (itemAPI) {
             purchaseInvoiceData[endpointline].push({
@@ -408,7 +404,7 @@ export class purchaseInvoicesService {
             });
           } else {
             purchaseInvoiceData[endpointline].push({
-              lineObjectNumber: qtySign > 0 ? '6000001' : '6090001',
+              lineObjectNumber: isReturn ? '6090001' : '6000001',
               description: (line.Nombre || '').substring(0, 100),
               lineType: 'Account',
               quantity: quantity,

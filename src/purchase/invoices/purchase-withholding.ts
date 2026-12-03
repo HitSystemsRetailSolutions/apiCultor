@@ -39,7 +39,7 @@ export function resolvePurchaseWithholding<T extends PurchaseSourceLine>(lines: 
   const purchases = lines.filter((line) => !isWithholding(line));
   const vatBases = new Map<number, number>();
   for (const line of purchases) {
-    const quantity = Math.abs(Number(line.Servit ?? 0)) - Math.abs(Number(line.Tornat ?? 0));
+    const quantity = Number(line.Servit ?? 0) - Math.abs(Number(line.Tornat ?? 0));
     const vatRate = Number(line.Iva);
     const amount = cents(quantity * Number(line.UnitPrice) * (1 - Number(line.Descuento ?? 0) / 100));
     if (!Number.isFinite(vatRate) || !Number.isSafeInteger(amount))
