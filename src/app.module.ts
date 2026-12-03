@@ -13,6 +13,7 @@ import { TicketsModule } from './sales/tickets/tickets.module';
 import { xmlModule } from './sales/xml/xml.module';
 import { noSerieModule } from './sales/noSerie/noSerie.module';
 import { PurchaseInvoicesModule } from './purchase/invoices/purchaseInvoices.module';
+import { BankReconciliationModule } from './bank-reconciliation/bank-reconciliation.module';
 
 @Module({
   imports: [ConfigModule.forRoot(),
@@ -29,6 +30,7 @@ import { PurchaseInvoicesModule } from './purchase/invoices/purchaseInvoices.mod
     xmlModule,
     noSerieModule,
     PurchaseInvoicesModule,
+    BankReconciliationModule,
   ],
   controllers: [],
   providers: [],

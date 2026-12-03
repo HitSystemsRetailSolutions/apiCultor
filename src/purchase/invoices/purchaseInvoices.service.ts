@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { getTokenService } from 'src/connection/getToken.service';
 import { runSqlService } from 'src/connection/sqlConnection.service';
 import axios from 'axios';
@@ -11,6 +11,7 @@ import { parseStringPromise } from 'xml2js';
 import { Mutex } from 'async-mutex';
 import * as mqtt from 'mqtt';
 import { createHash } from 'crypto';
+import { cents, PURCHASE_WITHHOLDING_ACCOUNT_FILTER, purchaseWithholdingLine, PurchaseSourceLine, PurchaseWithholdingError, resolvePurchaseWithholding } from './purchase-withholding';
 
 let errores: string[] = [];
 @Injectable()
@@ -47,6 +48,7 @@ export class purchaseInvoicesService {
       const token = await this.token.getToken2(client_id, client_secret, tenant);
       const tabCompresIVA = `[ccFacturas_${tabla}_IVA]`;
       const tabCompresDATA = `[ccFacturas_${tabla}_DATA]`;
+      const withholdingFailures: string[] = [];
       let i = 1;
       for (const idFactura of idFacturas) {
         errores = [];
@@ -54,6 +56,8 @@ export class purchaseInvoicesService {
         let num: string | null = null;
         let endpoint: string = '';
         let yearPart: string = '';
+        let includesWithholding = false;
+        let newDraftUrl: string | undefined;
         try {
           if (this.getLock(idFactura).isLocked()) {
             console.log(`⏳ Esperando liberación del bloqueo para la factura de compra ${idFactura}...`);
@@ -115,9 +119,11 @@ export class purchaseInvoicesService {
             const dateField = endpoint === 'purchaseInvoices' ? 'invoiceDate' : 'creditMemoDate';
             const vendorDocumentNumberField = this.getVendorDocumentNumberField(endpoint);
             const yearFilter = `${dateField} ge ${yearPart}-01-01 and ${dateField} le ${yearPart}-12-31`;
+            const companyApi = `${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/v2.0/companies(${companyID})`;
+            const auth = { headers: { Authorization: 'Bearer ' + token } };
             let res;
             try {
-              res = await axios.get(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/v2.0/companies(${companyID})/${endpoint}?$filter=${vendorDocumentNumberField} eq '${num}' and totalAmountIncludingTax ne 0 and ${yearFilter}`, {
+              res = await axios.get(`${companyApi}/${endpoint}?$filter=${vendorDocumentNumberField} eq '${num}' and totalAmountIncludingTax ne 0 and ${yearFilter}`, {
                 headers: {
                   Authorization: 'Bearer ' + token,
                   'Content-Type': 'application/json',
@@ -154,18 +160,35 @@ export class purchaseInvoicesService {
               };
             }
 
-            invoiceData = await this.processInvoiceLines(invoiceData, endpointline, companyID, database, tabCompresDATA, x.IdFactura, x.EmpNif, client_id, client_secret, tenant, entorno);
+            const prepared = await this.processInvoiceLines(invoiceData, endpointline, companyID, database, tabCompresDATA, x.IdFactura, x.EmpNif, client_id, client_secret, tenant, entorno, Number(x.Total));
+            invoiceData = prepared.invoiceData;
 
             if (errores.length > 0) {
+              if (prepared.withholding)
+                throw new PurchaseWithholdingError('Revisa los artículos de la factura con retención.');
               console.log(`❌ Error en la factura de compra ${num}, pasamos a la siguiente factura.`);
               return;
             }
-            if (res.data.value.length === 0) {
-              const { id: newId, number: invoiceNumber } = await this.createPurchaseInvoice(endpoint, invoiceData, token, tenant, entorno, companyID);
-              facturaId_BC = newId;
-              const trackingLines = await this.createInvoiceLines(facturaId_BC, invoiceData, endpoint, token, tenant, entorno, companyID);
-              await this.createTrackingSpecifications(invoiceNumber, facturaId_BC, endpoint, trackingLines, token, tenant, entorno, companyID);
-            } else {
+            let withholdingAccount: string | undefined;
+            if (prepared.withholding) {
+              includesWithholding = true;
+              const accounts = await axios.get(`${companyApi}/accounts`, {
+                ...auth,
+                params: { $filter: PURCHASE_WITHHOLDING_ACCOUNT_FILTER, $select: 'number,category,accountType', $top: 2 },
+              });
+              if (accounts.data.value.length !== 1 || accounts.data.value[0]?.category !== 'Liabilities' ||
+                accounts.data.value[0]?.accountType !== 'Posting' || accounts.data['@odata.nextLink'])
+                throw new PurchaseWithholdingError('Configura una única cuenta de registro habilitada para retenciones (4751) en Business Central.');
+              withholdingAccount = accounts.data.value[0].number;
+              invoiceData.purchaseInvoiceLines.push(purchaseWithholdingLine(withholdingAccount, prepared.withholding.amountCents));
+
+              const sameVendor = res.data.value.filter((invoice) => invoice.vendorNumber === vendorNumber);
+              if (res.data['@odata.nextLink'] || sameVendor.length > 1 || sameVendor.some((invoice) => invoice.status !== 'Draft'))
+                throw new PurchaseWithholdingError('Ya existe una factura de este proveedor que no se puede sustituir automáticamente.');
+              if (sameVendor.length === 1)
+                await axios.delete(`${companyApi}/${endpoint}(${sameVendor[0].id})`, auth);
+
+            } else if (res.data.value.length > 0) {
               facturaId_BC = res.data.value[0]['id'];
               try {
                 await axios.delete(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/v2.0/companies(${companyID})/${endpoint}(${facturaId_BC})`, {
@@ -180,11 +203,38 @@ export class purchaseInvoicesService {
                 this.logError(`❌ Error eliminando la factura de compra existente ${num} de BC: ${deleteError.message}`, deleteError);
                 throw deleteError;
               }
-              const { id: newId, number: invoiceNumber } = await this.createPurchaseInvoice(endpoint, invoiceData, token, tenant, entorno, companyID);
-              facturaId_BC = newId;
-              const trackingLines = await this.createInvoiceLines(facturaId_BC, invoiceData, endpoint, token, tenant, entorno, companyID);
-              await this.createTrackingSpecifications(invoiceNumber, facturaId_BC, endpoint, trackingLines, token, tenant, entorno, companyID);
             }
+            const created = await this.createPurchaseInvoice(endpoint, invoiceData, token, tenant, entorno, companyID);
+            facturaId_BC = created.id;
+            if (prepared.withholding) newDraftUrl = `${companyApi}/${endpoint}(${created.id})`;
+            const tracking = await this.createInvoiceLines(created.id, invoiceData, endpoint, token, tenant, entorno, companyID);
+            if (newDraftUrl && prepared.withholding) {
+              const { payableCents, vatCents } = prepared.withholding;
+              const resource = `${newDraftUrl}/purchaseInvoiceLines`;
+              const lines = await axios.get(resource, {
+                ...auth,
+                params: { $select: 'id,lineObjectNumber,description,taxCode,taxPercent' },
+              });
+              const irpf = lines.data.value.filter((line) => line.description === 'Retención IRPF');
+              if (irpf.length !== 1 || irpf[0].lineObjectNumber !== withholdingAccount)
+                throw new PurchaseWithholdingError('Business Central no ha confirmado la línea contable de la retención.');
+              let [line] = irpf;
+              if (line.taxCode || Number(line.taxPercent) !== 0) {
+                const tag = line['@odata.etag'];
+                if (!line.id || !tag)
+                  throw new PurchaseWithholdingError('No se puede corregir el IVA por defecto en la línea de retención.');
+                const updated = await axios.patch(`${resource}(${line.id})`, { taxCode: '' }, {
+                  headers: { ...auth.headers, 'If-Match': tag, Prefer: 'return=representation' },
+                });
+                line = updated.data;
+              }
+              const draft = await axios.get(newDraftUrl, auth);
+              if (!line || line.taxCode || Number(line.taxPercent) !== 0 ||
+                cents(draft.data.totalAmountIncludingTax) !== payableCents || cents(draft.data.totalTaxAmount) !== vatCents)
+                throw new PurchaseWithholdingError('En Business Central el IVA, el total a pagar o el tratamiento fiscal de la retención no coincide con la factura.');
+            }
+            await this.createTrackingSpecifications(created.number, created.id, endpoint, tracking, token, tenant, entorno, companyID);
+            newDraftUrl = undefined;
             await this.updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, x.IdFactura, database);
             await this.documentAttachments.syncDocumentAttachments(companyID, database, num, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
             /*const post = await this.postInvoice(companyID, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
@@ -194,24 +244,41 @@ export class purchaseInvoicesService {
             }*/
           });
         } catch (error) {
-          await this.handleError(error, num, endpoint, token, companyID, tenant, entorno, yearPart);
+          if (includesWithholding || error instanceof PurchaseWithholdingError) {
+            const message = error instanceof PurchaseWithholdingError ? error.message : 'Business Central no ha confirmado el borrador con retención.';
+            withholdingFailures.push(`${num}: ${message}`);
+            this.logError(`❌ No se sincronizó la factura de compra con retención ${num}`, error);
+            if (newDraftUrl) {
+              try {
+                await axios.delete(newDraftUrl, { headers: { Authorization: 'Bearer ' + token } });
+              } catch (cleanupError) {
+                this.logError(`❌ No se pudo eliminar el borrador con retención de la factura ${num}`, cleanupError);
+              }
+            }
+          } else {
+            await this.handleError(error, num, endpoint, token, companyID, tenant, entorno, yearPart);
+          }
           i++;
           continue;
         }
         console.log(`⏳ Sincronizando facturas de compra... -> ${i}/${idFacturas.length} --- ${((i / idFacturas.length) * 100).toFixed(2)}% `);
         i++;
       }
+      if (withholdingFailures.length)
+        throw new ConflictException(withholdingFailures.join(' '));
       return true;
     } catch (error) {
+      if (error instanceof ConflictException) throw error;
       this.logError(`❌ Error procesando las facturas de compra`, error);
       return false;
     }
   }
 
-  async processInvoiceLines(purchaseInvoiceData, endpointline, companyID, database, tabCompresDATA, Hit_IdFactura, empNif: string, client_id: string, client_secret: string, tenant: string, entorno: string) {
+  async processInvoiceLines(purchaseInvoiceData, endpointline, companyID, database, tabCompresDATA, Hit_IdFactura, empNif: string, client_id: string, client_secret: string, tenant: string, entorno: string, payable: number) {
     console.log(`📦 Procesando líneas de la factura de compra...`);
     const itemCache = new Map<string, Promise<string | false>>();
     const itemNumberCache = new Map<string, Promise<string>>();
+    let includesWithholding = false;
     try {
       const sqlQ = `SELECT
                     SUM(f.Servit) AS Servit,
@@ -240,10 +307,14 @@ export class purchaseInvoicesService {
       const invoiceLines = await this.sql.runSql(sqlQ, database);
       if (invoiceLines.recordset.length === 0) {
         console.warn(`⚠️ La factura de compra ${Hit_IdFactura} no tiene líneas.`);
-        return purchaseInvoiceData;
+        return { invoiceData: purchaseInvoiceData, withholding: undefined };
       }
 
-      for (const line of invoiceLines.recordset) {
+      const prepared = resolvePurchaseWithholding<PurchaseSourceLine & { Plu: string; Producto: string; nSerie: string }>(
+        invoiceLines.recordset, payable, endpointline === 'purchaseCreditMemoLines',
+      );
+      includesWithholding = Boolean(prepared.withholding);
+      for (const line of prepared.lines) {
         if (!line.Plu && line.Producto) {
           const codigo = this.shortCodigo(String(line.Producto));
           await this.ensureMateriaPrima(database, codigo, line.Nombre, line.UnitPrice, line.Iva, empNif);
@@ -264,7 +335,7 @@ export class purchaseInvoicesService {
         return itemNumberCache.get(itemId);
       };
 
-      for (const line of invoiceLines.recordset) {
+      for (const line of prepared.lines) {
         //console.log(`🔎 Línea factura: Producto=${line.Producto}, Plu=${line.Plu}, Nombre=${line.Nombre}`);
         let itemAPI: string | false = false;
         let itemNo = '';
@@ -288,7 +359,11 @@ export class purchaseInvoicesService {
           }
         }
 
-        if (itemAPI === 'error') return;
+        if (itemAPI === 'error') {
+          if (prepared.withholding)
+            throw new PurchaseWithholdingError('No se encontró un artículo de la factura con retención en BC.');
+          return { invoiceData: purchaseInvoiceData, withholding: undefined };
+        }
 
         const servit = Number(line.Servit || 0);
         const tornat = Number(line.Tornat || 0);
@@ -349,9 +424,11 @@ export class purchaseInvoicesService {
       }
 
       console.log(`✅ Todas las líneas de la factura de compra procesadas`);
-      return purchaseInvoiceData;
+      return { invoiceData: purchaseInvoiceData, withholding: prepared.withholding };
     } catch (error) {
       this.logError('❌ Error en el procesamiento de las líneas de la factura de compra', error);
+      if (includesWithholding && !(error instanceof PurchaseWithholdingError))
+        throw new PurchaseWithholdingError('Revisa las líneas de compra de la factura con retención.');
       throw error;
     }
   }
