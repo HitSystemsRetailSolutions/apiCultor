@@ -14,6 +14,7 @@ export class helpersService {
 
         // Transformamos los patrones usando letra = [A-Z] y número = \d
         const patterns = [
+            /^IE(?:\d{7}[A-Z]{1,2}|\d[A-Z]\d{5}[A-Z])$/,
             /^ES\d{8}[A-Z]$/,   // ES########@
             /^\d{8}[A-Z]$/,     // ########@
             /^ES[A-Z]\d{8}$/,   // ES@########

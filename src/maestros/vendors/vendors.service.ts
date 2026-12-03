@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { getTokenService } from 'src/connection/getToken.service';
-import { runSqlService } from 'src/connection/sqlConnection.service';
-import { helpersService } from 'src/helpers/helpers.service';
+import { getTokenService } from '../../connection/getToken.service';
+import { runSqlService } from '../../connection/sqlConnection.service';
+import { helpersService } from '../../helpers/helpers.service';
 import axios from 'axios';
 import * as mqtt from 'mqtt';
 
@@ -37,6 +37,10 @@ export class vendorsService {
   }
 
   async getPaymentMethodId(pMethodCode: string, companyID: string, client_id: string, client_secret: string, tenant: string, entorno: string) {
+    if (pMethodCode?.trim() === '7') {
+      return this.ensureRemittancePaymentMethod(companyID, client_id, client_secret, tenant, entorno);
+    }
+
     let code = pMethodCode;
     if (pMethodCode === '1') code = 'DOM.';
     if (pMethodCode === '2') code = 'CHEQUE';
@@ -45,6 +49,30 @@ export class vendorsService {
 
     return this.getIdFromAPI('paymentMethods', `code eq '${code}'`, companyID, client_id, client_secret, tenant, entorno);
   }
+
+  private async ensureRemittancePaymentMethod(companyID: string, client_id: string, client_secret: string, tenant: string, entorno: string) {
+    const code = 'REMESA';
+    const lookup = () => this.getIdFromAPI('paymentMethods', `code eq '${code}'`, companyID, client_id, client_secret, tenant, entorno);
+    const existing = await lookup();
+    if (existing) return existing;
+
+    const token = await this.tokenService.getToken2(client_id, client_secret, tenant);
+    try {
+      const { data } = await axios.post<{ id: string }>(
+        `${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/v2.0/companies(${companyID})/paymentMethods`,
+        { code, displayName: 'Remesa' },
+        { headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } },
+      );
+      if (!data?.id) throw new Error('Business Central no ha confirmado la creación de la forma de pago Remesa.');
+      return data.id;
+    } catch (error) {
+      // Otro envío puede haber creado la misma forma de pago entre la consulta y el alta.
+      const confirmed = await lookup();
+      if (confirmed) return confirmed;
+      throw error;
+    }
+  }
+
   async getCurrencyId(currencyCode: string, companyID: string, client_id: string, client_secret: string, tenant: string, entorno: string) {
     const id = await this.getIdFromAPI('currencies', `code eq '${currencyCode}'`, companyID, client_id, client_secret, tenant, entorno);
     return id;
