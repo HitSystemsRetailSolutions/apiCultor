@@ -30,3 +30,13 @@ it('leaves ordinary purchase lines in the existing flow', () => {
     withholding: undefined,
   });
 });
+
+it('uses signed quantities to calculate withholding when a purchase includes a return', () => {
+  const purchase = { ...rental, Nombre: 'Material de prueba', UnitPrice: 10, Servit: 4 };
+  const returned = { ...purchase, Servit: -4 };
+  const lines = [rental, purchase, returned];
+  expect(resolvePurchaseWithholding([...lines, irpf], 510, false)).toEqual({
+    lines,
+    withholding: { amountCents: 9500, vatCents: 10500, payableCents: 51000 },
+  });
+});
