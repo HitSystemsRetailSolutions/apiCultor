@@ -12,6 +12,13 @@ export class PurchaseWithholdingError extends Error {}
 export const PURCHASE_WITHHOLDING_ACCOUNT_FILTER =
   "startswith(number,'4751') and directPosting eq true and blocked eq false";
 
+export const PURCHASE_WITHHOLDING_TAX_CODE = 'IVA0';
+
+export function hasZeroVatOnWithholding(line?: { taxCode?: string; taxPercent?: number | string | null }): boolean {
+  return line?.taxCode === PURCHASE_WITHHOLDING_TAX_CODE &&
+    line.taxPercent != null && String(line.taxPercent).trim() !== '' && Number(line.taxPercent) === 0;
+}
+
 export function purchaseWithholdingLine(account: string, amountCents: number) {
   return {
     lineType: 'Account',
@@ -19,7 +26,7 @@ export function purchaseWithholdingLine(account: string, amountCents: number) {
     description: 'Retención IRPF',
     quantity: 1,
     unitCost: -amountCents / 100,
-    taxCode: '',
+    taxCode: PURCHASE_WITHHOLDING_TAX_CODE,
   };
 }
 

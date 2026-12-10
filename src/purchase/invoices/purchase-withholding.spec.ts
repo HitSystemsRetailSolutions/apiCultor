@@ -1,4 +1,4 @@
-import { PURCHASE_WITHHOLDING_ACCOUNT_FILTER, purchaseWithholdingLine, resolvePurchaseWithholding } from './purchase-withholding';
+import { hasZeroVatOnWithholding, PURCHASE_WITHHOLDING_ACCOUNT_FILTER, purchaseWithholdingLine, resolvePurchaseWithholding } from './purchase-withholding';
 
 const rental = { Nombre: 'Alquiler de ejemplo', UnitPrice: 500, Servit: 1, Tornat: 0, Iva: 21, Descuento: 0 };
 const irpf = { Nombre: 'IRPF', UnitPrice: 19, Servit: 1, Tornat: 0, Iva: 0, Descuento: 0 };
@@ -15,8 +15,15 @@ it('takes a 19 percent withholding out of the purchase lines while keeping VAT a
     withholding: { amountCents: 9500, vatCents: 10500, payableCents: 51000 },
   });
   expect(purchaseWithholdingLine('4751099', 9500)).toMatchObject({
-    lineType: 'Account', lineObjectNumber: '4751099', quantity: 1, unitCost: -95, taxCode: '',
+    lineType: 'Account', lineObjectNumber: '4751099', quantity: 1, unitCost: -95, taxCode: 'IVA0',
   });
+});
+
+it('requires Business Central to confirm the explicit zero VAT code on the withholding line', () => {
+  expect(hasZeroVatOnWithholding({ taxCode: 'IVA0', taxPercent: 0 })).toBe(true);
+  expect(hasZeroVatOnWithholding({ taxCode: '', taxPercent: 0 })).toBe(false);
+  expect(hasZeroVatOnWithholding({ taxCode: 'IVA21', taxPercent: 21 })).toBe(false);
+  expect(hasZeroVatOnWithholding({ taxCode: 'IVA0', taxPercent: null })).toBe(false);
 });
 
 it('rejects mismatched totals and ambiguous withholding markers', () => {
