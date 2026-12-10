@@ -11,7 +11,7 @@ import { parseStringPromise } from 'xml2js';
 import { Mutex } from 'async-mutex';
 import * as mqtt from 'mqtt';
 import { createHash } from 'crypto';
-import { cents, PURCHASE_WITHHOLDING_ACCOUNT_FILTER, purchaseWithholdingLine, PurchaseSourceLine, PurchaseWithholdingError, resolvePurchaseWithholding } from './purchase-withholding';
+import { cents, hasZeroVatOnWithholding, PURCHASE_WITHHOLDING_ACCOUNT_FILTER, PURCHASE_WITHHOLDING_TAX_CODE, purchaseWithholdingLine, PurchaseSourceLine, PurchaseWithholdingError, resolvePurchaseWithholding } from './purchase-withholding';
 
 let errores: string[] = [];
 @Injectable()
@@ -219,17 +219,17 @@ export class purchaseInvoicesService {
               if (irpf.length !== 1 || irpf[0].lineObjectNumber !== withholdingAccount)
                 throw new PurchaseWithholdingError('Business Central no ha confirmado la línea contable de la retención.');
               let [line] = irpf;
-              if (line.taxCode || Number(line.taxPercent) !== 0) {
+              if (!hasZeroVatOnWithholding(line)) {
                 const tag = line['@odata.etag'];
                 if (!line.id || !tag)
                   throw new PurchaseWithholdingError('No se puede corregir el IVA por defecto en la línea de retención.');
-                const updated = await axios.patch(`${resource}(${line.id})`, { taxCode: '' }, {
+                const updated = await axios.patch(`${resource}(${line.id})`, { taxCode: PURCHASE_WITHHOLDING_TAX_CODE }, {
                   headers: { ...auth.headers, 'If-Match': tag, Prefer: 'return=representation' },
                 });
                 line = updated.data;
               }
               const draft = await axios.get(newDraftUrl, auth);
-              if (!line || line.taxCode || Number(line.taxPercent) !== 0 ||
+              if (!hasZeroVatOnWithholding(line) ||
                 cents(draft.data.totalAmountIncludingTax) !== payableCents || cents(draft.data.totalTaxAmount) !== vatCents)
                 throw new PurchaseWithholdingError('En Business Central el IVA, el total a pagar o el tratamiento fiscal de la retención no coincide con la factura.');
             }
