@@ -24,6 +24,7 @@ type Allocation = {
   amount: number;
   account?: string;
   invoiceId?: string;
+  creditMemo?: boolean;
   invoiceNumber?: string;
   taxId?: string;
   vendorTaxId?: string;
@@ -111,8 +112,12 @@ export class BankReconciliationService {
       const lines = [];
       for (const line of statement.lines) {
         if (!Array.isArray(line?.allocations) || !line.allocations.length) throw new BadRequestException('Falta una contrapartida en el extracto.');
-        const allocations = [];
+        let precedingInvoiceResolved = false;
+        const allocations: Array<Omit<Allocation, 'kind'> & { kind: Allocation['kind'] | 'vendorNet'; documentNo?: string; partnerNo?: string; offsetCreditDocumentNo?: string; offsetCreditAmount?: number }> = [];
         for (const allocation of line.allocations) {
+          if (allocation.creditMemo && (allocation.kind !== 'vendor' || !allocation.invoiceNumber || !(allocation.amount > 0)))
+            throw new BadRequestException('La rectificativa del extracto no es válida.');
+          if (!allocation.creditMemo) precedingInvoiceResolved = false;
           if (allocation.kind === 'account') {
             allocations.push(allocation);
             continue;
@@ -143,28 +148,43 @@ export class BankReconciliationService {
           }
           if (!allocation.invoiceNumber)
             throw new BadRequestException('La contrapartida del extracto no es válida.');
-          const key = JSON.stringify([allocation.kind, allocation.invoiceId, allocation.vendorTaxId, allocation.invoiceNumber]);
+          const key = JSON.stringify([allocation.kind, allocation.creditMemo, allocation.invoiceId, allocation.vendorTaxId, allocation.invoiceNumber]);
           let invoice = known.get(key);
           if (!invoice) {
             if (allocation.invoiceId && guid.test(allocation.invoiceId)) {
-              const set = allocation.kind === 'customer' ? 'salesInvoices' : 'purchaseInvoices';
+              const set = allocation.kind === 'customer' ? 'salesInvoices' : allocation.creditMemo ? 'purchaseCreditMemos' : 'purchaseInvoices';
               const lookup = await bc.get(`${base}/v2.0/${company}/${set}(${allocation.invoiceId})`, {
                 validateStatus: (status) => status === 200 || status === 404,
               });
-              const partnerNo = allocation.kind === 'customer' ? lookup.data?.customerNumber : lookup.data?.vendorNumber;
+              const partnerNo = allocation.kind === 'customer' ? lookup.data?.customerNumber : (lookup.data?.payToVendorNumber || lookup.data?.vendorNumber);
               if (lookup.status === 200 && typeof lookup.data?.number === 'string' && typeof partnerNo === 'string' &&
                 !['draft','inreview'].includes(String(lookup.data.status).toLowerCase().replace(/[^a-z]/g, '')))
                 invoice = { documentNo: lookup.data.number, partnerNo };
             }
             if (!invoice && allocation.kind === 'vendor' && allocation.vendorTaxId)
-              invoice = await this.findPostedPurchase(bc, `${base}/v2.0/${company}`, allocation.vendorTaxId, allocation.invoiceNumber);
+              invoice = await this.findPostedPurchase(bc, `${base}/v2.0/${company}`, allocation.vendorTaxId, allocation.invoiceNumber, allocation.creditMemo);
             if (!invoice) {
               missing.set(allocation.invoiceNumber, allocation.kind);
               continue;
             }
             known.set(key, invoice);
           }
-          allocations.push({ kind: allocation.kind, amount: allocation.amount, ...invoice });
+          if (allocation.creditMemo) {
+            // HitHub persists the credit immediately after the invoice in the same operation.
+            if (!precedingInvoiceResolved && missing.size) continue;
+            const previous = allocations[allocations.length - 1];
+            if (!precedingInvoiceResolved || !previous || previous.kind !== 'vendor' || !previous.documentNo || previous.partnerNo !== invoice.partnerNo ||
+              previous.offsetCreditDocumentNo || Math.round(-previous.amount * 100) <= Math.round(allocation.amount * 100))
+              throw new ConflictException('La rectificativa y la factura no se pueden aplicar al mismo proveedor de Business Central.');
+            previous.amount = (Math.round(previous.amount * 100) + Math.round(allocation.amount * 100)) / 100;
+            previous.kind = 'vendorNet';
+            previous.offsetCreditDocumentNo = invoice.documentNo;
+            previous.offsetCreditAmount = allocation.amount;
+            precedingInvoiceResolved = false;
+          } else {
+            allocations.push({ kind: allocation.kind, amount: allocation.amount, ...invoice });
+            precedingInvoiceResolved = allocation.kind === 'vendor';
+          }
         }
         lines.push({ ...line, allocations });
       }
@@ -221,22 +241,25 @@ export class BankReconciliationService {
     }
   }
 
-  private async findPostedPurchase(bc: ReturnType<typeof axios.create>, companyUrl: string, vendorTaxId: string, invoiceNumber: string) {
+  private async findPostedPurchase(bc: ReturnType<typeof axios.create>, companyUrl: string, vendorTaxId: string, invoiceNumber: string, creditMemo = false) {
     const taxId = vendorTaxIdForMatch(vendorTaxId);
     if (!taxId)
       throw new ConflictException('Comprueba el identificador fiscal del proveedor de la factura en HitHub.');
     const reference = invoiceNumber.replace(/'/g, "''");
+    const referenceField = creditMemo ? 'vendorCreditMemoNumber' : 'vendorInvoiceNumber';
+    const endpoint = creditMemo ? 'purchaseCreditMemos' : 'purchaseInvoices';
     const invoices = await bc.get<{ value: {
       number: string;
       vendorId: string;
       vendorNumber: string;
       payToVendorNumber?: string;
-      vendorInvoiceNumber: string;
+      vendorInvoiceNumber?: string;
+      vendorCreditMemoNumber?: string;
       status: string;
-    }[]; '@odata.nextLink'?: string }>(`${companyUrl}/purchaseInvoices`, {
+    }[]; '@odata.nextLink'?: string }>(`${companyUrl}/${endpoint}`, {
       params: {
-        $filter: `vendorInvoiceNumber eq '${reference}'`,
-        $select: 'number,vendorId,vendorNumber,payToVendorNumber,vendorInvoiceNumber,status',
+        $filter: `${referenceField} eq '${reference}'`,
+        $select: `number,vendorId,vendorNumber,payToVendorNumber,${referenceField},status`,
         $top: 20,
       },
     });
@@ -247,7 +270,7 @@ export class BankReconciliationService {
     let match: (typeof invoices.data.value)[number] | undefined;
     for (const row of invoices.data.value) {
       if (!row.number || !row.vendorNumber || !guid.test(row.vendorId) ||
-        row.vendorInvoiceNumber?.trim().toUpperCase() !== invoiceNumber.toUpperCase() ||
+        row[referenceField]?.trim().toUpperCase() !== invoiceNumber.toUpperCase() ||
         !['open', 'paid'].includes(row.status?.toLowerCase())) continue;
       let registeredTaxId = vendors.get(row.vendorId);
       if (registeredTaxId === undefined) {

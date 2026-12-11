@@ -65,6 +65,39 @@ it.each([
   expect(get.mock.calls[2][0]).toContain(`/vendors(${registered.vendorId})`);
 });
 
+it.each(['Open', 'Draft'])('only sends the net payment for a posted supplier credit memo (%s)', async (status) => {
+  const externalId = key.slice(0, 32).toUpperCase();
+  const vendorId = '55555555-5555-4555-a555-555555555555';
+  get.mockResolvedValueOnce({ status: 404 })
+    .mockResolvedValueOnce({ data: { value: [
+      { number: 'BC-FAC-10', vendorId, vendorNumber: 'P-EJEMPLO', vendorInvoiceNumber: 'FAC-10', status: 'Open' },
+    ] } })
+    .mockResolvedValueOnce({ data: { taxRegistrationNumber: 'B12345678' } })
+    .mockResolvedValueOnce({ data: { value: [
+      { number: 'BC-AB-10', vendorId, vendorNumber: 'P-EJEMPLO', vendorCreditMemoNumber: 'AB-10', status },
+    ] } })
+    .mockResolvedValueOnce({ data: { taxRegistrationNumber: 'B12345678' } });
+  post.mockResolvedValueOnce({ data: { externalId } });
+  const transfer = service.execute({
+    operation: 'movement', importKey: key, companyId: BANK_TEST_COMPANY,
+    statement: { lines: [{ externalId, allocations: [
+      { kind: 'vendor', invoiceNumber: 'FAC-10', vendorTaxId: 'B12345678', amount: -130 },
+      { kind: 'vendor', creditMemo: true, invoiceNumber: 'AB-10', vendorTaxId: 'B12345678', amount: 9 },
+    ] }] },
+  });
+  if (status === 'Draft') {
+    await expect(transfer).rejects.toThrow(/AB-10.*Recibidas/);
+    expect(post).not.toHaveBeenCalled();
+    return;
+  }
+  await expect(transfer).resolves.toEqual({ status: 'sent' });
+  expect(get.mock.calls[3][0]).toMatch(/\/purchaseCreditMemos$/);
+  expect(get.mock.calls[3][1].params.$filter).toBe("vendorCreditMemoNumber eq 'AB-10'");
+  expect(JSON.parse(post.mock.calls[0][1].payload).lines[0].allocations).toEqual([
+    { kind: 'vendorNet', amount: -121, partnerNo: 'P-EJEMPLO', documentNo: 'BC-FAC-10', offsetCreditDocumentNo: 'BC-AB-10', offsetCreditAmount: 9 },
+  ]);
+});
+
 it('requires a banking environment even when the usual invoice environment is configured', async () => {
   delete process.env.BC_BANK_ENVIRONMENT;
   await expect(service.execute({ operation: 'register', importKey: key, companyId: BANK_TEST_COMPANY })).rejects.toThrow('entorno de pruebas');
