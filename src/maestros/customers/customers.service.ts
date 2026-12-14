@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { getTokenService } from 'src/connection/getToken.service';
-import { runSqlService } from 'src/connection/sqlConnection.service';
-import { helpersService } from 'src/helpers/helpers.service';
+import { getTokenService } from '../../connection/getToken.service';
+import { runSqlService } from '../../connection/sqlConnection.service';
+import { helpersService } from '../../helpers/helpers.service';
 import axios from 'axios';
 import * as mqtt from 'mqtt';
 
@@ -144,14 +144,24 @@ export class customersService {
       }
       code = bankAccount.data.code;
     } else {
-      await axios.patch(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/HitSystems/HitSystems/v2.0/companies(${companyID})/CustomerBankAccount(${res.data.value[0].id})`, bankFields, {
-        headers: {
-          Authorization: 'Bearer ' + token,
-          'Content-Type': 'application/json',
-          'If-Match': res.data.value[0]['@odata.etag'] || '*',
-        },
-      });
-      code = res.data.value[0].code;
+      const account = res.data.value[0];
+      const { bankBranchNo, bankAccountNo, swiftCode } = bankFields;
+      const updates = {
+        ...(bankBranchNo && bankBranchNo !== account.bankBranchNo ? { bankBranchNo } : {}),
+        ...(bankAccountNo && bankAccountNo !== account.bankAccountNo ? { bankAccountNo } : {}),
+        ...(swiftCode && !account.swiftCode?.trim() ? { swiftCode } : {}),
+      };
+
+      if (Object.keys(updates).length > 0) {
+        await axios.patch(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/HitSystems/HitSystems/v2.0/companies(${companyID})/CustomerBankAccount(${account.id})`, updates, {
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+            'If-Match': account['@odata.etag'] || '*',
+          },
+        });
+      }
+      code = account.code;
     }
     return code;
   }
@@ -258,10 +268,12 @@ export class customersService {
     let customerId = '';
     let customerNumber = '';
     let customerComercial = '';
+    let directDebitCreationFailed = false;
 
     let i = 1;
     for (const customer of customers.recordset) {
       let tradeName = '';
+      let creatingDirectDebitCustomer = false;
       try {
         if (customer.nomFactura === 'AMBOS' && codiHIT) {
           const query = `SELECT * FROM Clients WHERE codi= ${codiHIT}`;
@@ -279,6 +291,7 @@ export class customersService {
           displayName: `${customer.NOMBREFISCAL}` || `${customer.NOMBRE}`,
           tradeName: `${tradeName}`,
           type: 'Company',
+          ...(customer.FORMAPAGO === 'DOM.' ? { partnerType: 'Person' } : {}),
           addressLine1: `${customer.DIRECCION}`,
           city: `${customer.CIUDAD}`,
           country: 'ES',
@@ -312,7 +325,14 @@ export class customersService {
           continue;
         }
         if (res.data.value.length === 0) {
-          const createCustomer = await axios.post(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/HitSystems/HitSystems/v2.0/companies(${companyID})/customers`, customerData1, {
+          creatingDirectDebitCustomer = database.toLowerCase() === 'fac_hitrs' && customer.FORMAPAGO === 'DOM.';
+          const directDebitIban = creatingDirectDebitCustomer ? this.sanitizeIBAN(customer.IBAN) : '';
+          if (creatingDirectDebitCustomer && !directDebitIban) {
+            throw new Error('El alta de un cliente con pago DOM. requiere un IBAN para crear el mandato SEPA.');
+          }
+
+          const createCustomerData = directDebitIban ? { ...customerData1, directDebitIban } : customerData1;
+          const createCustomer = await axios.post(`${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/HitSystems/HitSystems/v2.0/companies(${companyID})/customers`, createCustomerData, {
             headers: {
               Authorization: 'Bearer ' + token,
               'Content-Type': 'application/json',
@@ -396,6 +416,7 @@ export class customersService {
         if (nif) {
           throw error;
         }
+        directDebitCreationFailed ||= creatingDirectDebitCustomer;
         continue;
       }
       console.log(`⏳ Sincronizando cliente ${customer.NOMBREFISCAL} ... -> ${i}/${customers.recordset.length} --- ${((i / customers.recordset.length) * 100).toFixed(2)}% `);
@@ -404,7 +425,7 @@ export class customersService {
     if (nif) {
       return { customerNumber, customerId, customerComercial };
     }
-    return true;
+    return !directDebitCreationFailed;
   }
 
   async getCustomerFromAPI(companyID, database, nif, client_id: string, client_secret: string, tenant: string, entorno: string, codiHIT?: string) {
@@ -461,10 +482,9 @@ export class customersService {
   }
 
   private getSpanishBankFieldsFromIBAN(iban: string) {
-    const ccc = iban?.startsWith('ES') && iban.length >= 24 ? iban.substring(4, 24) : '';
+    const ccc = /^(?:ES\d{2})?(\d{20})$/.exec(iban)?.[1] ?? '';
     const bankNo = ccc.substring(0, 4);
     const branchNo = ccc.substring(4, 8);
-    const controlDigit = ccc.substring(8, 10);
     const accountNo = ccc.substring(10, 20);
 
     return {
@@ -490,6 +510,7 @@ export class customersService {
       '0234': 'BCOEESMM107',
       '0235': 'PICIESMMXXX',
       '1465': 'INGDESMMXXX',
+      '2038': 'CAIXESBBXXX',
       '2045': 'CECAESMM048',
       '2056': 'CECAESMM086',
       '2080': 'CAGLESMMXXX',

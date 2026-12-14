@@ -538,12 +538,13 @@ export class invoicesService {
       await this.locations.getLocationFromAPI(companyId, database, clientCodi, client_id, client_secret, tenant, entorno);
     }
 
+    const soapOperation = database.toLowerCase() === 'fac_hitrs' ? 'CreateInvoiceWithSepa' : 'CreateInvoice';
     const soapEnvelope = `
       <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
                     xmlns:tns="urn:microsoft-dynamics-schemas/codeunit/CreateInvoice">
         <soap:Header/>
         <soap:Body>
-          <tns:CreateInvoice>
+          <tns:${soapOperation}>
             <tns:serie>${safeSerie}</tns:serie>
             <tns:docType>${safeDocType}</tns:docType>
             <tns:externalDocNo>${safeDocNO}</tns:externalDocNo>
@@ -552,7 +553,7 @@ export class invoicesService {
             <tns:locationCode>${safeLocationCode}</tns:locationCode>
             <tns:type>${safeType}</tns:type>
             <tns:salespersonCode>${safeCustomerComercial}</tns:salespersonCode>
-          </tns:CreateInvoice>
+          </tns:${soapOperation}>
         </soap:Body>
       </soap:Envelope>`.trim();
 
@@ -566,7 +567,7 @@ export class invoicesService {
           Authorization: "Bearer " + token,
           "Content-Type": "text/xml; charset=utf-8",
           SOAPAction:
-            "urn:microsoft-dynamics-schemas/codeunit/CreateInvoice:CreateInvoice",
+            `urn:microsoft-dynamics-schemas/codeunit/CreateInvoice:${soapOperation}`,
         },
       }
     );
@@ -576,7 +577,7 @@ export class invoicesService {
 
     // Extraer el valor del ID
     const id =
-      parsed["Soap:Envelope"]?.["Soap:Body"]?.["CreateInvoice_Result"]?.["return_value"];
+      parsed["Soap:Envelope"]?.["Soap:Body"]?.[`${soapOperation}_Result`]?.["return_value"];
 
     const cleanId = id.replace(/[{}]/g, '');
     console.log("🆔 ID de la factura:", cleanId);
