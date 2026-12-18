@@ -52,12 +52,13 @@ export class ticketsService {
       this.logError('Error al obtener el token', { client_id, tenant });
       return false;
     }
+    let success = true;
     for (const licencia of botiga) {
       if (this.getLock(licencia).isLocked()) {
         console.log(`⏳ Esperando liberación del bloqueo para la tienda ${licencia} (Tickets)...`);
       }
 
-      await this.getLock(licencia).runExclusive(async () => {
+      const storeResult = await this.getLock(licencia).runExclusive(async () => {
         let timestamp;
         let records = await this.sql.runSql(`SELECT * FROM records WHERE concepte = 'BC_Tickets_${licencia}'`, database);
         if (records.recordset.length > 0) {
@@ -292,12 +293,15 @@ export class ticketsService {
             const rawInvoiceNumber = `VENTAS_${licencia}_${formatDate(ultimaFechaSincronizada, "YYYYMMDD")}`;
             const invoiceNumber = rawInvoiceNumber.length > 35 ? rawInvoiceNumber.substring(0, 35) : rawInvoiceNumber;
 
+            let stage = 'preparar el archivo CSV';
+            let consolidationStarted = false;
             try {
               const nombreArchivo = `v_venut_${licencia}_${formatDateUTC(primerTicket.Data)}-${formatDateUTC(ultimoTicket.Data)}.csv`;
               console.log(`Generando CSV para los tickets del día ${dia} en la tienda ${licencia}: ${nombreArchivo}`);
 
               // Puede haber quedado una factura borrador de un intento anterior. Hay que
               // eliminarla antes de volver a consolidar para no duplicar documentos en BC.
+              stage = 'limpiar las facturas borrador previas';
               await this.deleteInvoicesByExternalDocumentNumber(
                 companyID,
                 invoiceNumber,
@@ -308,18 +312,23 @@ export class ticketsService {
               );
 
               // 4.1 Generar CSV temporal
+              stage = 'generar el archivo CSV';
               console.log(`Exportando ${ticketsDia.recordset.length} tickets a CSV...`);
               await this.exportTicketsToCsv(ticketsDia, `./csvTickets/${nombreArchivo}`);
 
               // 4.2 Cargar CSV a tabla intermedia en BC
               const base64Csv = await this.csvToBase64(`./csvTickets/${nombreArchivo}`);
 
+              stage = 'importar el CSV en Business Central';
               await this.callImport(base64Csv, nombreArchivo, entorno, tenant, client_id, client_secret, companyID);
 
               // 4.3 Consolidar tickets en facturas
+              stage = 'consolidar los tickets en Business Central';
+              consolidationStarted = true;
               await this.ticketsToInvoice(licencia, formatDate(ultimoTicket.Data), entorno, tenant, client_id, client_secret, companyID);
 
               // 4.4 Registrar (Post) facturas creadas
+              stage = 'buscar las facturas consolidadas';
               console.log(`Buscando factura con externalDocumentNumber: ${invoiceNumber}`);
 
               const idsFactura = await this.getInvoiceID(companyID, invoiceNumber, client_id, client_secret, tenant, entorno);
@@ -328,12 +337,14 @@ export class ticketsService {
               }
 
               for (const idFactura of idsFactura) {
+                stage = `registrar la factura ${idFactura}`;
                 await this.invoices.postInvoice(companyID, idFactura, client_id, client_secret, tenant, entorno, "salesInvoices");
               }
 
               // --- FINAL: Éxito ---
               // Solo si todo ha salido bien (import, convertir, registrar), avanzamos el timestamp local
               if (ultimaFechaSincronizada && !diaManual) {
+                stage = 'actualizar el marcador de sincronización';
                 const ts = new Date(ultimaFechaSincronizada).toISOString().slice(0, 19).replace("T", " ");
                 await this.sql.runSql(`UPDATE records SET TimeStamp = '${ts}' WHERE concepte = 'BC_Tickets_${licencia}'`, database);
               }
@@ -344,24 +355,26 @@ export class ticketsService {
               });
 
             } catch (error) {
+              this.logError(`❌ Error procesando tickets del día ${dia} en la tienda ${licencia} al ${stage}`, error);
               // La API de BC no agrupa todo el flujo en una transacción. Si falla la
               // consolidación o el registro, eliminamos todos los borradores del intento.
-              try {
-                await this.deleteInvoicesByExternalDocumentNumber(
-                  companyID,
-                  invoiceNumber,
-                  client_id,
-                  client_secret,
-                  tenant,
-                  entorno,
-                );
-              } catch (deleteError) {
-                this.logError(`❌ Error limpiando las facturas de ${invoiceNumber} después del fallo`, deleteError);
+              if (consolidationStarted) {
+                try {
+                  await this.deleteInvoicesByExternalDocumentNumber(
+                    companyID,
+                    invoiceNumber,
+                    client_id,
+                    client_secret,
+                    tenant,
+                    entorno,
+                  );
+                } catch (deleteError) {
+                  this.logError(`❌ Error limpiando las facturas de ${invoiceNumber} después del fallo`, deleteError);
+                }
               }
 
-              // No actualizamos timestamp local, así que reintentará el día entero en la próxima ejecución.
-              this.logError(`❌ Error procesando tickets del día ${dia} en la tienda ${licencia}`, error);
-              continue;
+              // Detener esta tienda mantiene pendiente el día para el siguiente intento.
+              return false;
             }
           }
         } catch (error) {
@@ -369,8 +382,9 @@ export class ticketsService {
           return false;
         }
       });
+      if (storeResult === false) success = false;
     }
-    return true;
+    return success;
   }
 
   async exportTicketsToCsv(tickets, outputPath) {
@@ -562,28 +576,24 @@ export class ticketsService {
       return null;
     }
     const url = `${process.env.baseURL}/v2.0/${tenant}/${entorno}/api/v2.0/companies(${companyID})/salesInvoices`;
-    try {
-      const headers = {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      };
-      const maxAttempts = 10;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const invoices = await this.getTicketInvoices(url, headers, invoiceNumber);
-        if (invoices.length > 0) {
-          if (attempt > 1) {
-            console.log(`✅ Se encontraron ${invoices.length} facturas de ${invoiceNumber} en el intento ${attempt}.`);
-          }
-          return invoices.map(invoice => invoice.id);
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    const maxAttempts = 10;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const invoices = await this.getTicketInvoices(url, headers, invoiceNumber);
+      if (invoices.length > 0) {
+        if (attempt > 1) {
+          console.log(`✅ Se encontraron ${invoices.length} facturas de ${invoiceNumber} en el intento ${attempt}.`);
         }
-
-        if (attempt < maxAttempts) {
-          console.log(`⏳ Las facturas de ${invoiceNumber} aún no son visibles en BC. Reintento ${attempt}/${maxAttempts}...`);
-          await this.wait(2000);
-        }
+        return invoices.map(invoice => invoice.id);
       }
-    } catch (error) {
-      this.logError('Error al obtener el ID de la factura', { companyID, invoiceNumber, error });
+
+      if (attempt < maxAttempts) {
+        console.log(`⏳ Las facturas de ${invoiceNumber} aún no son visibles en BC. Reintento ${attempt}/${maxAttempts}...`);
+        await this.wait(2000);
+      }
     }
     return null;
   }
@@ -639,14 +649,20 @@ export class ticketsService {
     headers: Record<string, string>,
     invoiceNumber: string,
   ): Promise<any[]> {
-    // El codeunit puede insertar el método de pago en distintas posiciones del
-    // número externo. Recuperamos todos los borradores VENTAS_ y filtramos localmente
-    // por tienda y fecha, siguiendo también todas las páginas de OData.
-    const invoiceParts = invoiceNumber.split('_');
-    const locationCode = invoiceParts[1];
-    const invoiceDate = invoiceParts[2];
+    // El método de pago puede cambiar la posición de la tienda y la fecha en la referencia.
+    const [, locationCode, invoiceDate] = invoiceNumber.split('_');
+    const filter = [
+      "startswith(externalDocumentNumber, 'VENTAS_')",
+      `contains(externalDocumentNumber, '_${locationCode.replace(/'/g, "''")}')`,
+      `contains(externalDocumentNumber, '${invoiceDate.replace(/'/g, "''")}')`,
+    ].join(' and ');
+    const query = new URLSearchParams({
+      '$schemaversion': '2.1',
+      '$select': 'id,externalDocumentNumber',
+      '$filter': filter,
+    });
     const invoices: any[] = [];
-    let nextUrl: string | null = `${url}?$select=id,externalDocumentNumber&$filter=startswith(externalDocumentNumber, 'VENTAS_')`;
+    let nextUrl: string | null = `${url}?${query}`;
 
     while (nextUrl) {
       const response = await axios.get(nextUrl, { headers });
@@ -654,8 +670,9 @@ export class ticketsService {
       invoices.push(...pageInvoices.filter(invoice => {
         const externalNumber = String(invoice.externalDocumentNumber ?? '');
         const parts = externalNumber.split('_');
-        return externalNumber.startsWith(invoiceNumber)
-          || (parts.includes(locationCode) && parts.includes(invoiceDate));
+        return externalNumber.startsWith('VENTAS_')
+          && (externalNumber.startsWith(invoiceNumber)
+            || (parts.includes(locationCode) && parts.includes(invoiceDate)));
       }));
       nextUrl = response?.data?.['@odata.nextLink'] ?? null;
     }
