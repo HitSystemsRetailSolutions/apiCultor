@@ -86,3 +86,36 @@ it('deja pendiente el día si Business Central cancela la consulta antes de impo
   expect(axios.post).not.toHaveBeenCalled();
   expect(runSql.mock.calls.some(([sql]) => sql.includes('UPDATE records'))).toBe(false);
 });
+
+describe('limpieza de borradores antes de importar', () => {
+  const draft = { id: 'draft-id', externalDocumentNumber: `${invoice}_EFECT`, status: 'Draft', '@odata.etag': 'W/"v1"' };
+  const posted = { ...draft, id: 'posted-id', status: 'Open' };
+
+  it.each([
+    { result: 'el borrador ya no existe', remaining: [], canImport: true },
+    { result: 'el borrador sigue existiendo', remaining: [draft], canImport: false },
+    { result: 'la factura está registrada con otro ID', remaining: [posted], canImport: false },
+  ])('comprueba el resultado del DELETE tras un timeout cuando $result', async ({ remaining, canImport }) => {
+    const runSql = jest.fn()
+      .mockResolvedValueOnce({ recordset: [{ TimeStamp: new Date('2026-11-26T12:00:00Z') }] })
+      .mockResolvedValueOnce({ recordset: [{ Data: new Date('2026-11-27T12:00:00Z') }] })
+      .mockResolvedValueOnce({ recordset: [] })
+      .mockResolvedValue({ recordset: [{ import: 1 }] });
+    const service = createService(runSql);
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const exportCsv = jest.spyOn(service, 'exportTicketsToCsv').mockRejectedValue(new Error('Fin de la prueba'));
+    jest.mocked(axios.get)
+      .mockResolvedValueOnce({ data: { value: [draft] } })
+      .mockResolvedValueOnce({ data: { value: remaining } });
+    jest.mocked(axios.isAxiosError).mockReturnValue(true);
+    jest.mocked(axios.delete).mockRejectedValue({ response: { data: { error: { code: 'RequestTimeout' } } } });
+
+    await service.syncTickets('company', 'database', 'client', 'secret', 'tenant', 'Sandbox', ['51'], '2026-11-27');
+
+    expect(axios.delete).toHaveBeenCalledTimes(1);
+    expect(axios.delete).toHaveBeenCalledWith(expect.stringContaining('(draft-id)'), {
+      headers: expect.objectContaining({ 'If-Match': draft['@odata.etag'] }),
+    });
+    expect(exportCsv).toHaveBeenCalledTimes(canImport ? 1 : 0);
+  });
+});
