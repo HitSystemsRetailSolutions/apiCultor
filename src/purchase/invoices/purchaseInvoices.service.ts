@@ -237,11 +237,11 @@ export class purchaseInvoicesService {
             newDraftUrl = undefined;
             await this.updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, x.IdFactura, database);
             await this.documentAttachments.syncDocumentAttachments(companyID, database, num, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
-            /*const post = await this.postInvoice(companyID, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
+            const post = await this.postInvoice(companyID, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
             if (post.status === 204) {
               console.log(`✅ Factura de compra ${num} sincronizada correctamente.`);
               await this.updateRegistro(companyID, database, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
-            }*/
+            }
           });
         } catch (error) {
           if (includesWithholding || error instanceof PurchaseWithholdingError) {
