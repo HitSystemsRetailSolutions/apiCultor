@@ -19,6 +19,13 @@ const dayjs = require("dayjs");
 const utc = require("dayjs/plugin/utc");
 dayjs.extend(utc);
 
+interface TicketInvoice {
+  id: string;
+  externalDocumentNumber: string;
+  status: string;
+  '@odata.etag'?: string;
+}
+
 @Injectable()
 export class ticketsService {
   private client = mqtt.connect({
@@ -623,22 +630,33 @@ export class ticketsService {
     };
 
     const invoices = await this.getTicketInvoices(url, headers, invoiceNumber);
+    const unsafeInvoice = invoices.find(invoice => invoice.status !== 'Draft' || !invoice['@odata.etag']);
+    if (unsafeInvoice) {
+      throw new Error(`No se puede confirmar un borrador eliminable para ${unsafeInvoice.externalDocumentNumber} (${unsafeInvoice.status || 'estado desconocido'})`);
+    }
 
-    const deleteErrors: any[] = [];
     let deleted = 0;
     for (const invoice of invoices) {
       try {
-        await axios.delete(`${url}(${invoice.id})`, { headers });
-        deleted++;
-        console.log(`🗑️ Factura borrador ${invoice.id} (${invoice.externalDocumentNumber}) eliminada de BC.`);
+        await axios.delete(`${url}(${invoice.id})`, {
+          headers: { ...headers, 'If-Match': invoice['@odata.etag'] },
+        });
       } catch (error) {
-        deleteErrors.push({ invoice, error });
-        this.logError(`❌ No se pudo eliminar la factura ${invoice.id} (${invoice.externalDocumentNumber})`, error);
-      }
-    }
+        if (!axios.isAxiosError(error) ||
+            (error.response?.status !== 404 && error.response?.data?.error?.code !== 'RequestTimeout')) {
+          throw error;
+        }
 
-    if (deleteErrors.length > 0) {
-      throw new Error(`No se pudieron eliminar ${deleteErrors.length} de ${invoices.length} facturas de ${invoiceNumber}`);
+        this.logError(`⚠️ Business Central no confirmó el borrado de ${invoice.id} (${invoice.externalDocumentNumber})`, error);
+        const remaining = await this.getTicketInvoices(url, headers, invoiceNumber, 20_000);
+        const blockingInvoice = remaining.find(current => current.id === invoice.id ||
+          current.externalDocumentNumber === invoice.externalDocumentNumber || current.status !== 'Draft');
+        if (blockingInvoice) {
+          throw new Error(`Tras comprobar el borrado, Business Central sigue devolviendo ${blockingInvoice.externalDocumentNumber} (${blockingInvoice.id}, estado ${blockingInvoice.status || 'desconocido'})`);
+        }
+      }
+      deleted++;
+      console.log(`🗑️ Business Central confirma que ya no existe el borrador ${invoice.id} (${invoice.externalDocumentNumber}).`);
     }
 
     return deleted;
@@ -648,7 +666,8 @@ export class ticketsService {
     url: string,
     headers: Record<string, string>,
     invoiceNumber: string,
-  ): Promise<any[]> {
+    timeout?: number,
+  ): Promise<TicketInvoice[]> {
     // El método de pago puede cambiar la posición de la tienda y la fecha en la referencia.
     const [, locationCode, invoiceDate] = invoiceNumber.split('_');
     const filter = [
@@ -658,15 +677,16 @@ export class ticketsService {
     ].join(' and ');
     const query = new URLSearchParams({
       '$schemaversion': '2.1',
-      '$select': 'id,externalDocumentNumber',
+      '$select': 'id,externalDocumentNumber,status',
       '$filter': filter,
     });
-    const invoices: any[] = [];
+    const invoices: TicketInvoice[] = [];
     let nextUrl: string | null = `${url}?${query}`;
 
     while (nextUrl) {
-      const response = await axios.get(nextUrl, { headers });
-      const pageInvoices = response?.data?.value ?? [];
+      const { data } = await axios.get<{ value: TicketInvoice[]; '@odata.nextLink'?: string }>(nextUrl, { headers, timeout });
+      if (!Array.isArray(data?.value)) throw new Error('Respuesta inválida al consultar facturas en Business Central');
+      const pageInvoices = data.value;
       invoices.push(...pageInvoices.filter(invoice => {
         const externalNumber = String(invoice.externalDocumentNumber ?? '');
         const parts = externalNumber.split('_');
@@ -674,7 +694,7 @@ export class ticketsService {
           && (externalNumber.startsWith(invoiceNumber)
             || (parts.includes(locationCode) && parts.includes(invoiceDate)));
       }));
-      nextUrl = response?.data?.['@odata.nextLink'] ?? null;
+      nextUrl = data['@odata.nextLink'] ?? null;
     }
 
     return invoices;
