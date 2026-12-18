@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Query } from '@nestjs/common';
+import { BadGatewayException, Controller, Get, Query } from '@nestjs/common';
 import { ticketsService } from './tickets.service';
 
 // POST --> CON LA PETICIÓN ENVIAS DATOS, I ESPERAS RESPUESTA (EL PRECIO DE CIERTO PRODUCTO)
@@ -15,12 +15,13 @@ export class ticketsController {
     @Query('client_secret') client_secret: string,
     @Query('tenant') tenant: string,
     @Query('entorno') entorno: string,
-    @Query('botiga') botiga: string[],
+    @Query('botiga') botiga: string | string[],
     @Query('dia') dia?: string,
   ) {
-    let res = await this.ticketsService.syncTickets(companyID, database, client_id, client_secret, tenant, entorno, botiga, dia);
-    if (res == true) return { message: 'Se han sincronizado los tickets correctamente' };
-    else return 'Ha habido un error al sincronizar las previsiones de ventas';
+    const tiendas = typeof botiga === 'string' ? [botiga] : botiga;
+    const success = await this.ticketsService.syncTickets(companyID, database, client_id, client_secret, tenant, entorno, tiendas, dia);
+    if (!success) throw new BadGatewayException('La sincronización de tickets ha quedado incompleta');
+    return { message: 'Se han sincronizado los tickets correctamente' };
   }
 
   @Get('automateTicketSync')
