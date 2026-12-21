@@ -38,8 +38,11 @@ it('preserves both purchase and return lines for the same item, with zero net am
   expect(runSql.mock.calls[0][0]).toMatch(/GROUP BY[\s\S]*CASE WHEN f\.Servit < 0 THEN 1 ELSE 0 END/i);
 });
 
-it('ensures the posting-year table exists and inserts a tracking row when the invoice has none', async () => {
-  const runSql = jest.fn().mockResolvedValue({});
+it.each([true, false])('saves tracking with the vendor-code column available: %s', async (hasVendorCode) => {
+  const columns = ['HIT_ProveidorNom', 'HIT_NumFactura', 'HIT_SerieFactura', 'HIT_Total'];
+  if (hasVendorCode) columns.push('HIT_ProveidorCodi');
+  const runSql = jest.fn().mockResolvedValueOnce({ recordset: columns.map((name) => ({ name })) })
+    .mockResolvedValueOnce({});
   type SqlService = ConstructorParameters<typeof purchaseInvoicesService>[1];
   const service = new purchaseInvoicesService(undefined, { runSql } as unknown as SqlService,
     undefined, undefined, undefined, undefined, undefined);
@@ -63,4 +66,8 @@ it('ensures the posting-year table exists and inserts a tracking row when the in
     expect.stringMatching(/UPDATE \[BC_SyncPurchase_2027\][\s\S]*IF @@ROWCOUNT = 0\s+INSERT INTO \[BC_SyncPurchase_2027\]/),
     'hit-db', expect.objectContaining({ idPurchaseHit: 'hit-invoice', sourceNumber: 'F-001', sourceTotal: 12.1,
       vendorName: "Proveedor d'Exemple" }));
+  const [writeSql] = runSql.mock.calls[1];
+  expect(writeSql).toContain('HIT_NumFactura');
+  expect(writeSql.includes('HIT_ProveidorCodi')).toBe(hasVendorCode);
+  expect(writeSql.includes('@vendorNumber')).toBe(hasVendorCode);
 });
