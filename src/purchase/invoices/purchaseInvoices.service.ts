@@ -669,7 +669,7 @@ export class purchaseInvoicesService {
       throw new Error('El año de registro de la factura debe tener cuatro dígitos.');
     }
     const name = `BC_SyncPurchase_${year}`;
-    await this.sql.runSql(`
+    const result = await this.sql.runSql(`
       IF OBJECT_ID(N'${name}', N'U') IS NULL
       BEGIN TRY
         CREATE TABLE [dbo].[${name}] (
@@ -692,8 +692,11 @@ export class purchaseInvoicesService {
         IF ERROR_NUMBER() <> 2714 OR OBJECT_ID(N'${name}', N'U') IS NULL
           THROW;
       END CATCH;
+
+      SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'${name}', N'U');
     `, database);
-    return `[${name}]`;
+    const columns = new Set<string>(result.recordset.map(({ name }: { name: string }) => name.toLowerCase()));
+    return { table: `[${name}]`, columns };
   }
 
   async updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, idPurchaseHit, database, source?: { number: string; total: number }) {
@@ -706,7 +709,7 @@ export class purchaseInvoicesService {
       }
 
       const { id, number, postingDate, vendorId, totalAmountIncludingTax, vendorName, vendorNumber } = purchaseData.data;
-      const table = await this.ensurePurchaseSyncTable(database, postingDate.split('-')[0]);
+      const { table, columns } = await this.ensurePurchaseSyncTable(database, postingDate.split('-')[0]);
       const bcValues = { id, number, postingDate, vendorId, totalAmountIncludingTax, idPurchaseHit };
       const updateSql = `UPDATE ${table}${source ? ' WITH (UPDLOCK, HOLDLOCK)' : ''}
                          SET BC_IdPurchase = @id,
@@ -720,17 +723,33 @@ export class purchaseInvoicesService {
         return;
       }
 
+      const sourceFields = [
+        ['HIT_ProveidorNom', '@vendorName'],
+        ['HIT_ProveidorCodi', '@vendorNumber'],
+        ['HIT_NumFactura', '@sourceNumber'],
+        ['HIT_SerieFactura', "''"],
+        ['HIT_Total', '@sourceTotal'],
+      ].filter(([column]) => columns.has(column.toLowerCase()));
+      const insertFields = [
+        ['Id', 'NEWID()'],
+        ['HIT_IdFactura', '@idPurchaseHit'],
+        ...sourceFields,
+        ['BC_IdPurchase', '@id'],
+        ['BC_Number', '@number'],
+        ['BC_PostingDate', '@postingDate'],
+        ['BC_VendorId', '@vendorId'],
+        ['BC_totalAmountIncludingTax', '@totalAmountIncludingTax'],
+        ['Registrada', "'No'"],
+      ];
       await this.sql.runSql(`
         BEGIN TRY
           BEGIN TRANSACTION;
           ${updateSql}
           IF @@ROWCOUNT = 0
             INSERT INTO ${table} (
-              Id, HIT_IdFactura, HIT_ProveidorNom, HIT_ProveidorCodi, HIT_NumFactura, HIT_SerieFactura, HIT_Total,
-              BC_IdPurchase, BC_Number, BC_PostingDate, BC_VendorId, BC_totalAmountIncludingTax, Registrada
+              ${insertFields.map(([column]) => column).join(', ')}
             ) VALUES (
-              NEWID(), @idPurchaseHit, @vendorName, @vendorNumber, @sourceNumber, '', @sourceTotal,
-              @id, @number, @postingDate, @vendorId, @totalAmountIncludingTax, 'No'
+              ${insertFields.map(([, value]) => value).join(', ')}
             );
           COMMIT TRANSACTION;
         END TRY
