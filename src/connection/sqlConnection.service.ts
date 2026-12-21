@@ -24,10 +24,12 @@ export class runSqlService {
     pool = await new sql.ConnectionPool(config).connect();
   }
 
-  async runSql(req: string, db: string) {
+  async runSql(req: string, db: string, params: Record<string, string | number> = {}) {
     if (!pool) await this.PoolCreation();
-    const c = `use ${db}; ${req}`;
-    let r = await pool.request().query(c);
-    return r;
+    const request = pool.request();
+    for (const [name, value] of Object.entries(params)) {
+      request.input(name, value);
+    }
+    return request.query(`use ${db}; ${req}`);
   }
 }
