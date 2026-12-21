@@ -37,3 +37,30 @@ it('preserves both purchase and return lines for the same item, with zero net am
   ]);
   expect(runSql.mock.calls[0][0]).toMatch(/GROUP BY[\s\S]*CASE WHEN f\.Servit < 0 THEN 1 ELSE 0 END/i);
 });
+
+it('ensures the posting-year table exists and inserts a tracking row when the invoice has none', async () => {
+  const runSql = jest.fn().mockResolvedValue({});
+  type SqlService = ConstructorParameters<typeof purchaseInvoicesService>[1];
+  const service = new purchaseInvoicesService(undefined, { runSql } as unknown as SqlService,
+    undefined, undefined, undefined, undefined, undefined);
+  jest.spyOn(service, 'getPurchaseFromAPI').mockResolvedValue({ data: {
+    id: 'bc-invoice',
+    number: 'DRAFT-1',
+    postingDate: '2027-01-02',
+    vendorId: 'bc-vendor',
+    vendorName: "Proveedor d'Exemple",
+    vendorNumber: 'P001',
+    totalAmountIncludingTax: 12.1,
+  } } as Awaited<ReturnType<typeof service.getPurchaseFromAPI>>);
+
+  await service.updateSQLPurchase('company', 'bc-invoice', 'purchaseInvoices', 'client', 'unused',
+    'tenant', 'environment', 'hit-invoice', 'hit-db', { number: 'F-001', total: 12.1 });
+
+  expect(runSql).toHaveBeenNthCalledWith(1,
+    expect.stringMatching(/IF OBJECT_ID\(N'BC_SyncPurchase_2027', N'U'\) IS NULL\s+BEGIN TRY\s+CREATE TABLE \[dbo\]\.\[BC_SyncPurchase_2027\]/),
+    'hit-db');
+  expect(runSql).toHaveBeenNthCalledWith(2,
+    expect.stringMatching(/UPDATE \[BC_SyncPurchase_2027\][\s\S]*IF @@ROWCOUNT = 0\s+INSERT INTO \[BC_SyncPurchase_2027\]/),
+    'hit-db', expect.objectContaining({ idPurchaseHit: 'hit-invoice', sourceNumber: 'F-001', sourceTotal: 12.1,
+      vendorName: "Proveedor d'Exemple" }));
+});

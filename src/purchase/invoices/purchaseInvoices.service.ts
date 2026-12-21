@@ -235,7 +235,10 @@ export class purchaseInvoicesService {
             }
             await this.createTrackingSpecifications(created.number, created.id, endpoint, tracking, token, tenant, entorno, companyID);
             newDraftUrl = undefined;
-            await this.updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, x.IdFactura, database);
+            await this.updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, x.IdFactura, database, {
+              number: String(num),
+              total: Number(x.Total),
+            });
             await this.documentAttachments.syncDocumentAttachments(companyID, database, num, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
             const post = await this.postInvoice(companyID, facturaId_BC, client_id, client_secret, tenant, entorno, endpoint);
             if (post.status === 204) {
@@ -661,7 +664,39 @@ export class purchaseInvoicesService {
     }
   }
 
-  async updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, idPurchaseHit, database) {
+  private async ensurePurchaseSyncTable(database: string, year: string) {
+    if (!/^\d{4}$/.test(year)) {
+      throw new Error('El año de registro de la factura debe tener cuatro dígitos.');
+    }
+    const name = `BC_SyncPurchase_${year}`;
+    await this.sql.runSql(`
+      IF OBJECT_ID(N'${name}', N'U') IS NULL
+      BEGIN TRY
+        CREATE TABLE [dbo].[${name}] (
+          Id uniqueidentifier NOT NULL PRIMARY KEY,
+          HIT_IdFactura uniqueidentifier NOT NULL UNIQUE,
+          HIT_ProveidorNom nvarchar(250) NULL,
+          HIT_ProveidorCodi nvarchar(50) NULL,
+          HIT_NumFactura nvarchar(100) NULL,
+          HIT_SerieFactura nvarchar(50) NULL,
+          HIT_Total decimal(19, 6) NULL,
+          BC_IdPurchase uniqueidentifier NULL,
+          BC_Number nvarchar(100) NULL,
+          BC_PostingDate date NULL,
+          BC_VendorId uniqueidentifier NULL,
+          BC_totalAmountIncludingTax decimal(19, 6) NULL,
+          Registrada varchar(2) NOT NULL DEFAULT ('No')
+        );
+      END TRY
+      BEGIN CATCH
+        IF ERROR_NUMBER() <> 2714 OR OBJECT_ID(N'${name}', N'U') IS NULL
+          THROW;
+      END CATCH;
+    `, database);
+    return `[${name}]`;
+  }
+
+  async updateSQLPurchase(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno, idPurchaseHit, database, source?: { number: string; total: number }) {
     try {
       const purchaseData = await this.getPurchaseFromAPI(companyID, facturaId_BC, endpoint, client_id, client_secret, tenant, entorno);
 
@@ -670,18 +705,40 @@ export class purchaseInvoicesService {
         return false;
       }
 
-      const { id, number, postingDate, vendorId, totalAmountIncludingTax } = purchaseData.data;
-      const year = postingDate.split('-')[0];
+      const { id, number, postingDate, vendorId, totalAmountIncludingTax, vendorName, vendorNumber } = purchaseData.data;
+      const table = await this.ensurePurchaseSyncTable(database, postingDate.split('-')[0]);
+      const bcValues = { id, number, postingDate, vendorId, totalAmountIncludingTax, idPurchaseHit };
+      const updateSql = `UPDATE ${table}${source ? ' WITH (UPDLOCK, HOLDLOCK)' : ''}
+                         SET BC_IdPurchase = @id,
+                             BC_Number = @number,
+                             BC_PostingDate = @postingDate,
+                             BC_VendorId = @vendorId,
+                             BC_totalAmountIncludingTax = @totalAmountIncludingTax
+                         WHERE HIT_IdFactura = @idPurchaseHit;`;
+      if (!source) {
+        await this.sql.runSql(updateSql, database, bcValues);
+        return;
+      }
 
-      const updateSql = `UPDATE [BC_SyncPurchase_${year}]
-                         SET BC_IdPurchase = '${id}',
-                            BC_Number = '${number}',
-                            BC_PostingDate = '${postingDate}',
-                            BC_VendorId = '${vendorId}',
-                            BC_totalAmountIncludingTax = ${totalAmountIncludingTax}
-                         WHERE HIT_IdFactura = '${idPurchaseHit}'`;
-
-      await this.sql.runSql(updateSql, database);
+      await this.sql.runSql(`
+        BEGIN TRY
+          BEGIN TRANSACTION;
+          ${updateSql}
+          IF @@ROWCOUNT = 0
+            INSERT INTO ${table} (
+              Id, HIT_IdFactura, HIT_ProveidorNom, HIT_ProveidorCodi, HIT_NumFactura, HIT_SerieFactura, HIT_Total,
+              BC_IdPurchase, BC_Number, BC_PostingDate, BC_VendorId, BC_totalAmountIncludingTax, Registrada
+            ) VALUES (
+              NEWID(), @idPurchaseHit, @vendorName, @vendorNumber, @sourceNumber, '', @sourceTotal,
+              @id, @number, @postingDate, @vendorId, @totalAmountIncludingTax, 'No'
+            );
+          COMMIT TRANSACTION;
+        END TRY
+        BEGIN CATCH
+          IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+          THROW;
+        END CATCH;
+      `, database, { ...bcValues, vendorName, vendorNumber, sourceNumber: source.number, sourceTotal: source.total });
     } catch (error) {
       this.logError(`❌ Error al actualizar la factura de compra con id ${facturaId_BC} en BC_SyncPurchase`, error);
       throw error;
